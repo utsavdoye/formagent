@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { currentUser } from "../../../lib/supabase/server.js";
+import { takeAiQuota } from "../../../lib/quota.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -62,6 +63,13 @@ export async function POST(request) {
   // Sending it anyway is how you get a hallucinated "Thank you."
   if (audio.size < 8000) {
     return NextResponse.json({ text: "" });
+  }
+
+  if (!(await takeAiQuota("transcribe"))) {
+    return NextResponse.json(
+      { error: "That is a lot of recordings in the last hour. Take a short break, or type it instead." },
+      { status: 429 }
+    );
   }
 
   // Not every Groq account has every Whisper model, so try them in turn.

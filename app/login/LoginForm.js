@@ -135,7 +135,7 @@ export default function LoginForm() {
             type="password"
             value={password}
             required
-            minLength={6}
+            minLength={signingUp ? 8 : undefined}
             autoComplete={signingUp ? "new-password" : "current-password"}
             onChange={(e) => setPassword(e.target.value)}
           />

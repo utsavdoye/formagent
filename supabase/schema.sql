@@ -1,4 +1,4 @@
--- FormAgent database schema
+-- JiffyThat database schema
 -- Paste this whole file into Supabase → SQL Editor → New query → Run.
 -- Safe to run more than once.
 
@@ -123,12 +123,8 @@ grant all on public.responses  to service_role;
 -- They can never read anyone's responses.
 -- ---------------------------------------------------------------------------
 
-drop policy if exists "anyone may read an open form" on public.forms;
-create policy "anyone may read an open form"
-  on public.forms
-  for select
-  to anon, authenticated
-  using (is_open = true);
+-- Reading a form is NOT done through a policy any more: a policy would let
+-- the public key list every form. See get_public_form() at the end of this file.
 
 drop policy if exists "anyone may answer an open form" on public.responses;
 create policy "anyone may answer an open form"
@@ -144,8 +140,7 @@ create policy "anyone may answer an open form"
   );
 
 grant usage on schema public to anon;
-grant select on public.forms to anon;
-grant insert on public.responses to anon;
+-- Column-level insert grant for answers: see the security section at the end.
 
 -- ---------------------------------------------------------------------------
 -- Closing rules, branding, the live response count, and spam protection
@@ -280,52 +275,44 @@ begin
     raise exception 'form_past_deadline';
   end if;
 
-  -- There used to be three counting checks here: how many this sender had sent
-  -- to this form in an hour, to any form in an hour, and how many the form had
-  -- taken in a minute. They are gone, and deliberately.
-  --
-  -- Counting is O(n): every submission had to re-read every submission already
-  -- sitting in the window. Measured on 5,000 students arriving together, the
-  -- per-sender count alone read 5,043 pages PER INSERT and turned a 0.7-second
-  -- job into 34 seconds. Worse, it could not be made cheap and still allow a
-  -- campus crowd, because the ceiling had to sit above 5,000 for the crowd to
-  -- get in, and a ceiling that high catches nothing but the crowd.
-  --
-  -- The honest position: from the database's side, 5,000 students behind one
-  -- college router and one script are the same thing. Counting requests cannot
-  -- separate them, so counting was buying nothing at a real price. What does
-  -- the work instead, all of it O(1):
-  --   * the hidden trap field and the three-second floor, in the app
-  --   * the duplicate check below, which catches the payload a script repeats
-  --   * the deadline and the open/closed flag
-  --   * the form's owner, who can close it and delete in bulk
-  --
-  --
-  -- A whole-form-per-minute ceiling was tried here too and removed for the same
-  -- reason: counting a minute's worth of submissions is O(n) in exactly the
-  -- window where n is largest, and any ceiling high enough to let 5,000 people
-  -- through is too high to stop anything else. Measured, it fired on the real
-  -- crowd and not on the spam.
-  -- Raising the ceilings above so a classroom fits means a determined script
-  -- could push hundreds of rows an hour. From the server's side, sixty students
-  -- behind one college router and one script look identical — counting requests
-  -- cannot tell them apart. What CAN: sixty students never send byte-identical
-  -- answers, and a script usually sends nothing else. So the same sender
-  -- repeating an identical answer inside a minute is refused.
-  --
-  -- Guarded by the 8-character test so a one-question "Yes / No" poll, where
-  -- a whole class genuinely does answer identically, is left alone. Any form
-  -- asking a name or an email clears that bar, and two different people do not
-  -- share one.
+  -- The time is the database's, never the sender's. Otherwise a hand-made
+  -- request could backdate itself into last week's chart.
+  new.submitted_at := now();
+
+  -- The website checks every answer before sending, but the public key can
+  -- reach this table directly. So the database checks the shape too:
+  -- an object, only keys that are real question ids, nothing enormous.
+  -- (The website allows 5,000 characters per answer and 60 questions.)
+  if new.answers is null or jsonb_typeof(new.answers) <> 'object' then
+    raise exception 'bad_answers';
+  end if;
+  if length(new.answers::text) > 300000 then
+    raise exception 'answers_too_big';
+  end if;
+  if exists (
+    select 1 from jsonb_each(new.answers) kv
+     where length(kv.value::text) > 12000
+  ) then
+    raise exception 'answers_too_big';
+  end if;
+  if exists (
+    select 1 from jsonb_object_keys(new.answers) k
+     where not exists (
+       select 1 from jsonb_array_elements(coalesce(f.fields, '[]'::jsonb)) e
+        where e->>'id' = k
+     )
+  ) then
+    raise exception 'bad_answers';
+  end if;
+
+  -- Same sender, byte-identical answers, inside a minute: a double send or a
+  -- script. See schema.sql for why this is the only flood check.
   if new.ip_hash is not null
      and exists (
-       select 1 from jsonb_each_text(coalesce(new.answers, '{}'::jsonb)) as kv(k, v)
+       select 1 from jsonb_each_text(new.answers) as kv(k, v)
         where length(v) >= 8
      )
      and exists (
-       -- Matched on a hash rather than by comparing the answers themselves, so
-       -- this stays an index lookup when 500 people send at once instead of
-       -- every submission re-reading every other submission.
        select 1 from public.responses r
         where r.form_id = new.form_id
           and r.ip_hash = new.ip_hash
@@ -336,10 +323,7 @@ begin
     raise exception 'already_sent';
   end if;
 
-  -- An upload answer is only the path the file landed at. Nothing stopped a
-  -- hand-made request from naming a file that was never uploaded, which would
-  -- show a resume in the dashboard that opens to nothing. Check it is really
-  -- there, and really inside this form's own folder.
+  -- An upload answer must name a file that really landed in this form's folder.
   for fld in select * from jsonb_array_elements(coalesce(f.fields, '[]'::jsonb))
   loop
     if fld->>'type' = 'file' then
@@ -368,7 +352,6 @@ create trigger responses_gate
   before insert on public.responses
   for each row execute function public.check_form_accepting();
 
-grant insert (form_id, answers, ip_hash) on public.responses to anon;
 
 -- ---------------------------------------------------------------------------
 -- File storage
@@ -391,20 +374,7 @@ on conflict (id) do update set public = true, file_size_limit = 2097152;
 
 -- --- form-files -------------------------------------------------------------
 
-drop policy if exists "attach a file to an open form" on storage.objects;
-create policy "attach a file to an open form"
-  on storage.objects
-  for insert
-  to anon, authenticated
-  with check (
-    bucket_id = 'form-files'
-    and exists (
-      select 1 from public.forms f
-      where f.id = (storage.foldername(name))[1]
-        and f.is_open
-        and (f.closes_at is null or now() < f.closes_at)
-    )
-  );
+-- "attach a file to an open form" is defined in the security section below.
 
 drop policy if exists "only the form owner reads its files" on storage.objects;
 create policy "only the form owner reads its files"
@@ -473,3 +443,279 @@ create policy "remove your own logo"
     bucket_id = 'form-logos'
     and (storage.foldername(name))[1] = auth.uid()::text
   );
+
+
+-- ===========================================================================
+-- Security (added December 2026). Same as supabase/2026-12-security.sql.
+-- ===========================================================================
+
+-- ---------------------------------------------------------------------------
+-- 1. Forms can no longer be listed by the public key
+-- ---------------------------------------------------------------------------
+
+drop policy if exists "anyone may read an open form" on public.forms;
+revoke select on public.forms from anon;
+
+-- Is this form taking answers right now? Used by the insert rules below.
+-- security definer, so the rule can look at the form even though the visitor
+-- can no longer read the forms table.
+create or replace function public.form_accepts(p_id text)
+returns boolean
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+begin
+  return exists (
+    select 1 from public.forms f
+     where f.id = p_id
+       and f.is_open
+       and (f.closes_at is null or now() < f.closes_at)
+  );
+end;
+$$;
+
+-- The one way a stranger reads a form: by its exact id, safe columns only.
+-- Never returns user_id, workspace_id or the response count.
+create or replace function public.get_public_form(p_id text)
+returns table (
+  id text, title text, description text, submit_label text, thank_you text,
+  fields jsonb, is_open boolean, closes_at timestamptz, accent text, logo_url text
+)
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+begin
+  return query
+    select f.id, f.title, f.description, f.submit_label, f.thank_you,
+           f.fields, f.is_open, f.closes_at, f.accent, f.logo_url
+      from public.forms f
+     where f.id = p_id;
+end;
+$$;
+
+revoke all on function public.form_accepts(text)    from public;
+revoke all on function public.get_public_form(text) from public;
+grant execute on function public.form_accepts(text)    to anon, authenticated;
+grant execute on function public.get_public_form(text) to anon, authenticated;
+
+
+-- ---------------------------------------------------------------------------
+-- 2. Answers: who may write which columns, and what the database checks
+-- ---------------------------------------------------------------------------
+
+-- A visitor may set exactly three columns. The table-wide grant that used to
+-- sit next to this one made the column list meaningless.
+revoke insert on public.responses from anon, authenticated;
+grant insert (form_id, answers, ip_hash) on public.responses to anon, authenticated;
+revoke update on public.responses from anon, authenticated;
+
+-- Owners read answers, not fingerprints. ip_hash exists only for the database's
+-- own duplicate check; a form owner has no reason to see it, and with a weak
+-- salt it could be guessed back into an address.
+revoke select on public.responses from authenticated;
+grant select (id, form_id, answers, submitted_at) on public.responses to authenticated;
+
+drop policy if exists "anyone may answer an open form" on public.responses;
+create policy "anyone may answer an open form"
+  on public.responses
+  for insert
+  to anon, authenticated
+  with check (public.form_accepts(form_id));
+
+
+
+-- ---------------------------------------------------------------------------
+-- 3. Size limits on forms and sections, and a per-account cap
+-- ---------------------------------------------------------------------------
+-- "not valid" means old rows are not re-checked (so this can never fail on
+-- existing data); every new or edited row is. The limits sit well above what
+-- the website itself allows.
+
+alter table public.forms drop constraint if exists forms_size_sane;
+alter table public.forms add constraint forms_size_sane check (
+  char_length(id) between 4 and 40
+  and char_length(title) <= 200
+  and char_length(description) <= 2000
+  and char_length(submit_label) <= 60
+  and char_length(thank_you) <= 1000
+  and length(fields::text) <= 300000
+  and coalesce(char_length(accent), 0) <= 7
+  and coalesce(char_length(logo_url), 0) <= 500
+) not valid;
+
+create or replace function public.check_owner_quota()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if tg_table_name = 'forms' then
+    if (select count(*) from public.forms where user_id = new.user_id) >= 500 then
+      raise exception 'too_many_forms';
+    end if;
+  elsif tg_table_name = 'workspaces' then
+    if (select count(*) from public.workspaces where user_id = new.user_id) >= 100 then
+      raise exception 'too_many_sections';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists forms_quota on public.forms;
+create trigger forms_quota
+  before insert on public.forms
+  for each row execute function public.check_owner_quota();
+
+drop trigger if exists workspaces_quota on public.workspaces;
+create trigger workspaces_quota
+  before insert on public.workspaces
+  for each row execute function public.check_owner_quota();
+
+
+-- ---------------------------------------------------------------------------
+-- 4. Uploads: safe file types, and a ceiling per form
+-- ---------------------------------------------------------------------------
+-- No web pages, no SVGs, no scripts. application/octet-stream stays allowed
+-- because some phones send documents without a type; a file with that type is
+-- always downloaded, never opened as a page.
+
+update storage.buckets
+   set allowed_mime_types = array[
+     'application/pdf',
+     'image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/heic', 'image/heif',
+     'application/msword',
+     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+     'application/vnd.ms-powerpoint',
+     'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+     'application/vnd.ms-excel',
+     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+     'text/plain', 'text/csv',
+     'application/zip', 'application/x-zip-compressed',
+     'audio/mpeg', 'audio/mp4', 'audio/webm', 'audio/ogg', 'audio/wav', 'audio/x-m4a',
+     'application/octet-stream'
+   ]
+ where id = 'form-files';
+
+update storage.buckets
+   set allowed_mime_types = array['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+ where id = 'form-logos';
+
+-- Room for another upload in this form's folder? Generous for real use: two
+-- tries per file question per answer, plus 200 spare so a whole class can
+-- upload before anyone presses Send. It stops one person pouring gigabytes
+-- into a single form.
+create or replace function public.form_file_room(p_id text)
+returns boolean
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+declare
+  per_answer int;
+  answers    int;
+  used       int;
+begin
+  select greatest(1, (select count(*) from jsonb_array_elements(coalesce(f.fields, '[]'::jsonb)) e
+                       where e->>'type' = 'file')),
+         f.response_count
+    into per_answer, answers
+    from public.forms f
+   where f.id = p_id;
+
+  if not found then
+    return false;
+  end if;
+
+  select count(*) into used
+    from storage.objects o
+   where o.bucket_id = 'form-files'
+     and (storage.foldername(o.name))[1] = p_id;
+
+  return used < 200 + 2 * per_answer * answers;
+end;
+$$;
+
+revoke all on function public.form_file_room(text) from public;
+grant execute on function public.form_file_room(text) to anon, authenticated;
+
+drop policy if exists "attach a file to an open form" on storage.objects;
+create policy "attach a file to an open form"
+  on storage.objects
+  for insert
+  to anon, authenticated
+  with check (
+    bucket_id = 'form-files'
+    and public.form_accepts((storage.foldername(name))[1])
+    and public.form_file_room((storage.foldername(name))[1])
+  );
+
+
+-- ---------------------------------------------------------------------------
+-- 5. AI usage limits per account
+-- ---------------------------------------------------------------------------
+-- Nobody reads or writes this table directly. The website calls
+-- take_ai_quota('generate' | 'transcribe') as the signed-in person, and gets
+-- back true (go ahead) or false (slow down).
+
+create table if not exists public.ai_usage (
+  user_id  uuid not null references auth.users (id) on delete cascade,
+  kind     text not null check (kind in ('generate', 'transcribe')),
+  at       timestamptz not null default now()
+);
+create index if not exists ai_usage_user_idx on public.ai_usage (user_id, kind, at desc);
+
+alter table public.ai_usage enable row level security;
+revoke all on public.ai_usage from anon, authenticated;
+grant all on public.ai_usage to service_role;
+
+create or replace function public.take_ai_quota(p_kind text)
+returns boolean
+language plpgsql
+volatile
+security definer
+set search_path = public
+as $$
+declare
+  uid        uuid := auth.uid();
+  per_hour   int;
+  per_day    int;
+  last_hour  int;
+  last_day   int;
+begin
+  if uid is null or p_kind not in ('generate', 'transcribe') then
+    return false;
+  end if;
+
+  -- A teacher building forms for a whole term does maybe ten a day. These
+  -- leave lots of room for that and none for a script.
+  if p_kind = 'generate' then per_hour := 40;  per_day := 200;
+  else                        per_hour := 80;  per_day := 400;
+  end if;
+
+  select count(*) filter (where at > now() - interval '1 hour'),
+         count(*)
+    into last_hour, last_day
+    from public.ai_usage
+   where user_id = uid and kind = p_kind and at > now() - interval '1 day';
+
+  if last_hour >= per_hour or last_day >= per_day then
+    return false;
+  end if;
+
+  insert into public.ai_usage (user_id, kind) values (uid, p_kind);
+  delete from public.ai_usage where user_id = uid and at < now() - interval '2 days';
+  return true;
+end;
+$$;
+
+revoke all on function public.take_ai_quota(text) from public;
+grant execute on function public.take_ai_quota(text) to authenticated;
+
+

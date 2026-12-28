@@ -3,6 +3,11 @@ import { generateWithGroq, generateWithClaude, aiProvider } from "../../../lib/a
 import { parseInstructions } from "../../../lib/parse.js";
 import { normalizeForm } from "../../../lib/schema.js";
 import { currentUser } from "../../../lib/supabase/server.js";
+import { takeAiQuota } from "../../../lib/quota.js";
+
+// About three minutes of speech. Longer than any real description of a form,
+// short enough that nobody can paste a novel in to run up the model.
+const MAX_INSTRUCTION_CHARS = 6000;
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -28,6 +33,20 @@ export async function POST(request) {
     return NextResponse.json(
       { error: "Describe the form you want in a sentence or two." },
       { status: 400 }
+    );
+  }
+
+  if (instructions.length > MAX_INSTRUCTION_CHARS) {
+    return NextResponse.json(
+      { error: `That is a lot to take in at once. Keep it under ${MAX_INSTRUCTION_CHARS.toLocaleString()} characters — list just the details you want to collect.` },
+      { status: 413 }
+    );
+  }
+
+  if (!(await takeAiQuota("generate"))) {
+    return NextResponse.json(
+      { error: "You have built a lot of forms in the last hour. Take a short break and try again." },
+      { status: 429 }
     );
   }
 

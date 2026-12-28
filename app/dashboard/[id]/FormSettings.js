@@ -177,7 +177,7 @@ export default function FormSettings({ form, shareUrl, onSaved }) {
           <input
             id="logo"
             type="file"
-            accept="image/png,image/jpeg,image/webp,image/svg+xml"
+            accept="image/png,image/jpeg,image/webp,image/gif"
             disabled={logoBusy}
             onChange={pickLogo}
           />

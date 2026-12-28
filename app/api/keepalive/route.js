@@ -24,7 +24,14 @@ export async function GET() {
   // A real query, not just a reachable endpoint. Supabase counts database
   // activity, so pinging a page that never talks to the database would keep
   // Vercel happy and let Supabase fall asleep anyway.
-  const { error } = await client.from("forms").select("id").limit(1);
+  // get_public_form is the public key's one way into the forms table now
+  // (the table itself can't be listed). Asking for an id that does not exist
+  // is still a real database query, which is all Supabase needs to see.
+  let { error } = await client.rpc("get_public_form", { p_id: "keepalive" });
+  if (error && (error.code === "PGRST202" || error.code === "42883")) {
+    // Security SQL not run yet: the old direct read still works then.
+    ({ error } = await client.from("forms").select("id").limit(1));
+  }
   if (error) {
     return NextResponse.json(
       { ok: false, error: error.message, code: error.code || null },

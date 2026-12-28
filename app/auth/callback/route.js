@@ -21,5 +21,7 @@ export async function GET(request) {
     return NextResponse.redirect(`${origin}/login?error=sign_in_failed`);
   }
 
-  return NextResponse.redirect(`${origin}${next.startsWith("/") ? next : "/"}`);
+  // Only a path on this site: "/reset" yes, "//other.site" or "/\\other" no.
+  const safeNext = /^\/(?![\/\\])/.test(next) ? next : "/";
+  return NextResponse.redirect(`${origin}${safeNext}`);
 }
