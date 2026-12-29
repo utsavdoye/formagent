@@ -513,11 +513,11 @@ revoke insert on public.responses from anon, authenticated;
 grant insert (form_id, answers, ip_hash) on public.responses to anon, authenticated;
 revoke update on public.responses from anon, authenticated;
 
--- Owners read answers, not fingerprints. ip_hash exists only for the database's
--- own duplicate check; a form owner has no reason to see it, and with a weak
--- salt it could be guessed back into an address.
-revoke select on public.responses from authenticated;
-grant select (id, form_id, answers, submitted_at) on public.responses to authenticated;
+-- Owners keep table-wide SELECT on their answers (RLS still limits them to
+-- their own forms). A column-only grant was tried to hide ip_hash and broke the
+-- dashboard: PostgREST's embedded "responses(count)" needs table-level SELECT.
+-- Set RESPONSE_SALT in Vercel so ip_hash can't be guessed back to an address.
+grant select on public.responses to authenticated;
 
 drop policy if exists "anyone may answer an open form" on public.responses;
 create policy "anyone may answer an open form"
